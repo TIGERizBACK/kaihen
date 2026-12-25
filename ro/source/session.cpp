@@ -347,11 +347,16 @@ Result publishJitAlias(RoSession* s, u64 destination, u64 offset, u64 size, cons
     return 0;
 }
 
+/// The most ranges one PublishJitRanges or MapJitImage request may carry. The
+/// ranges are copied into a local array of this size so that the send buffer,
+/// which the client may change during the call, is read exactly once.
+constexpr u64 MaxJitRanges = 256;
+
 /// Copies several ranges into a JIT view. All ranges are checked before any
 /// is written: each lies in the mapping, and together they use exactly the
 /// payload.
 Result publishJitRanges(RoSession* s, u64 destination, u64 count, const RoRequest& request) {
-    if (!request.ranges || !request.input || !count ||
+    if (!request.ranges || !request.input || !count || count > MaxJitRanges ||
         count > request.ranges_size / sizeof(KaihenJitRange) ||
         request.ranges_size != count * sizeof(KaihenJitRange))
         return RoResult_BadRequest;
@@ -359,7 +364,12 @@ Result publishJitRanges(RoSession* s, u64 destination, u64 count, const RoReques
     if (!entry)
         return RoResult_BadRequest;
 
-    const auto* ranges = static_cast<const KaihenJitRange*>(request.ranges);
+    // Copy the client's ranges out of the shared send buffer once; a second
+    // thread in the client must not be able to change offset or size between
+    // the bounds check and the write (double-fetch).
+    KaihenJitRange ranges[MaxJitRanges];
+    std::memcpy(ranges, request.ranges, count * sizeof(KaihenJitRange));
+
     u64 payload_size = 0;
     for (u64 i = 0; i < count; i++) {
         const KaihenJitRange range = ranges[i];
@@ -439,10 +449,14 @@ Result setImagePermissions(Handle process, u64 destination, u64 size,
 Result mapJitImage(RoSession* s, u64 destination, u64 source, u64 size, u64 count,
                    const RoRequest& request) {
     if (!isPageRange(destination, size) || !isPageRange(source, size) || !request.ranges || !count ||
+        count > MaxJitRanges ||
         count > request.ranges_size / sizeof(KaihenJitImageRange) ||
         request.ranges_size != count * sizeof(KaihenJitImageRange))
         return RoResult_BadRequest;
-    const auto* ranges = static_cast<const KaihenJitImageRange*>(request.ranges);
+    // Copy the ranges out of the shared send buffer once (see publishJitRanges):
+    // checkImageRanges and setImagePermissions must see the same values.
+    KaihenJitImageRange ranges[MaxJitRanges];
+    std::memcpy(ranges, request.ranges, count * sizeof(KaihenJitImageRange));
     if (!checkImageRanges(ranges, count, size))
         return RoResult_BadRequest;
 
